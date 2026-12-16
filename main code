@@ -1,0 +1,447 @@
+#include <Wire.h>
+#include <U8g2lib.h>
+#include <string.h>
+
+#define LDR_PIN 8
+
+// =====================================
+// OLED CONFIGURATION
+// =====================================
+
+// Page-buffer mode: uses much less SRAM
+U8G2_SSD1306_128X64_NONAME_1_HW_I2C display(
+  U8G2_R0,
+  U8X8_PIN_NONE
+);
+
+// =====================================
+// TIMING SETTINGS - UNCHANGED
+// =====================================
+
+const unsigned long FILTER_TIME = 20;
+
+const unsigned long MIN_PULSE = 60;
+const unsigned long DOT_DASH_THRESHOLD = 800;
+const unsigned long MAX_PULSE = 5000;
+
+const unsigned long LETTER_GAP = 900;
+const unsigned long WORD_GAP = 2200;
+const unsigned long MESSAGE_END_GAP = 4000;
+
+#define DEBUG_PULSES 0
+
+// =====================================
+// MEMORY-OPTIMISED VARIABLES
+// =====================================
+
+// Maximum five Morse symbols per character
+char morse[6] = "";
+byte morseLength = 0;
+
+// Fixed message buffer instead of String
+char receivedMessage[96] = "";
+byte messageLength = 0;
+
+int stableState = HIGH;
+int lastReading = HIGH;
+
+unsigned long lastChangeTime = 0;
+unsigned long pulseStart = 0;
+unsigned long lastPulseEnd = 0;
+
+bool receivingPulse = false;
+bool messageStarted = false;
+bool letterPrinted = false;
+bool wordSpacePrinted = false;
+
+// =====================================
+// ADD CHARACTER TO MESSAGE
+// =====================================
+
+void addToMessage(char c) {
+
+  if (messageLength < sizeof(receivedMessage) - 1) {
+    receivedMessage[messageLength++] = c;
+    receivedMessage[messageLength] = '\0';
+  }
+  else {
+    // Keep the newest characters when buffer is full
+    memmove(receivedMessage,
+            receivedMessage + 1,
+            sizeof(receivedMessage) - 2);
+
+    receivedMessage[sizeof(receivedMessage) - 2] = c;
+    receivedMessage[sizeof(receivedMessage) - 1] = '\0';
+  }
+}
+
+// =====================================
+// OLED DISPLAY FUNCTION
+// =====================================
+
+void updateOLED() {
+
+  display.firstPage();
+
+  do {
+
+    display.setFont(u8g2_font_5x8_tf);
+
+    display.drawStr(0, 8, "LI-FI MORSE RECEIVER");
+    display.drawHLine(0, 11, 128);
+
+    if (!messageStarted) {
+
+      display.drawStr(0, 27, "System Ready!");
+      display.drawStr(0, 40, "Waiting for");
+      display.drawStr(0, 51, "transmission...");
+
+    }
+
+    else {
+
+      display.drawStr(0, 21, "Received Message:");
+
+      // Display the latest 63 characters
+      // 21 characters per line, 3 lines
+
+      int start = 0;
+
+      if (messageLength > 63) {
+        start = messageLength - 63;
+      }
+
+      char line[22];
+
+      for (byte row = 0; row < 3; row++) {
+
+        byte index = 0;
+
+        while (index < 21) {
+
+          int position = start + row * 21 + index;
+
+          if (position >= messageLength) {
+            break;
+          }
+
+          line[index] = receivedMessage[position];
+          index++;
+        }
+
+        line[index] = '\0';
+
+        display.drawStr(0, 32 + row * 10, line);
+      }
+
+      // Current Morse symbols
+      char morseLine[16];
+
+      strcpy(morseLine, "Morse: ");
+      strncat(morseLine, morse, 5);
+
+      display.drawStr(0, 63, morseLine);
+    }
+
+  } while (display.nextPage());
+}
+
+// =====================================
+// MORSE CODE DECODER
+// =====================================
+
+char decodeMorse(const char *code) {
+
+  if (strcmp(code, ".-") == 0) return 'A';
+  if (strcmp(code, "-...") == 0) return 'B';
+  if (strcmp(code, "-.-.") == 0) return 'C';
+  if (strcmp(code, "-..") == 0) return 'D';
+  if (strcmp(code, ".") == 0) return 'E';
+  if (strcmp(code, "..-.") == 0) return 'F';
+  if (strcmp(code, "--.") == 0) return 'G';
+  if (strcmp(code, "....") == 0) return 'H';
+  if (strcmp(code, "..") == 0) return 'I';
+  if (strcmp(code, ".---") == 0) return 'J';
+  if (strcmp(code, "-.-") == 0) return 'K';
+  if (strcmp(code, ".-..") == 0) return 'L';
+  if (strcmp(code, "--") == 0) return 'M';
+  if (strcmp(code, "-.") == 0) return 'N';
+  if (strcmp(code, "---") == 0) return 'O';
+  if (strcmp(code, ".--.") == 0) return 'P';
+  if (strcmp(code, "--.-") == 0) return 'Q';
+  if (strcmp(code, ".-.") == 0) return 'R';
+  if (strcmp(code, "...") == 0) return 'S';
+  if (strcmp(code, "-") == 0) return 'T';
+  if (strcmp(code, "..-") == 0) return 'U';
+  if (strcmp(code, "...-") == 0) return 'V';
+  if (strcmp(code, ".--") == 0) return 'W';
+  if (strcmp(code, "-..-") == 0) return 'X';
+  if (strcmp(code, "-.--") == 0) return 'Y';
+  if (strcmp(code, "--..") == 0) return 'Z';
+
+  if (strcmp(code, "-----") == 0) return '0';
+  if (strcmp(code, ".----") == 0) return '1';
+  if (strcmp(code, "..---") == 0) return '2';
+  if (strcmp(code, "...--") == 0) return '3';
+  if (strcmp(code, "....-") == 0) return '4';
+  if (strcmp(code, ".....") == 0) return '5';
+  if (strcmp(code, "-....") == 0) return '6';
+  if (strcmp(code, "--...") == 0) return '7';
+  if (strcmp(code, "---..") == 0) return '8';
+  if (strcmp(code, "----.") == 0) return '9';
+
+  return '?';
+}
+
+// =====================================
+// FINISH CHARACTER
+// =====================================
+
+void finishCharacter() {
+
+  if (morseLength == 0) return;
+
+  morse[morseLength] = '\0';
+
+  char decoded = decodeMorse(morse);
+
+  if (decoded != '?') {
+
+    Serial.print(decoded);
+
+    addToMessage(decoded);
+  }
+
+  else {
+
+#if DEBUG_PULSES
+    Serial.print(F("[Invalid Morse]"));
+#endif
+
+  }
+
+  morseLength = 0;
+  morse[0] = '\0';
+
+  letterPrinted = true;
+
+  updateOLED();
+}
+
+// =====================================
+// SETUP
+// =====================================
+
+void setup() {
+
+  Serial.begin(9600);
+
+  Wire.begin();
+
+  display.begin();
+
+  display.clearBuffer();
+  display.sendBuffer();
+
+  pinMode(LDR_PIN, INPUT_PULLUP);
+
+  stableState = digitalRead(LDR_PIN);
+  lastReading = stableState;
+
+  lastChangeTime = millis();
+
+  Serial.println();
+  Serial.println(F("================================"));
+  Serial.println(F("       LI-FI MORSE RECEIVER"));
+  Serial.println(F("================================"));
+  Serial.println(F("System Ready!"));
+  Serial.println(F("Waiting for transmission..."));
+  Serial.println();
+
+  updateOLED();
+}
+
+// =====================================
+// MAIN LOOP
+// =====================================
+
+void loop() {
+
+  unsigned long now = millis();
+
+  int reading = digitalRead(LDR_PIN);
+
+  // ---------------------------------
+  // FILTER UNWANTED SENSOR CHANGES
+  // ---------------------------------
+
+  if (reading != lastReading) {
+
+    lastReading = reading;
+    lastChangeTime = now;
+  }
+
+  // ACCEPT STABLE SIGNAL
+
+  if (reading != stableState &&
+      now - lastChangeTime >= FILTER_TIME) {
+
+    stableState = reading;
+
+    // ---------------------------------
+    // LIGHT DETECTED
+    // LOW = LIGHT ON
+    // ---------------------------------
+
+    if (stableState == LOW) {
+
+      receivingPulse = true;
+      pulseStart = now;
+    }
+
+    // ---------------------------------
+    // LIGHT REMOVED
+    // HIGH = LIGHT OFF
+    // ---------------------------------
+
+    else if (receivingPulse) {
+
+      receivingPulse = false;
+
+      unsigned long duration = now - pulseStart;
+
+      // IGNORE VERY SHORT PULSES
+
+      if (duration >= MIN_PULSE &&
+          duration <= MAX_PULSE) {
+
+        // START MESSAGE
+
+        if (!messageStarted) {
+
+          Serial.print(F("Received Message: "));
+
+          messageStarted = true;
+
+          messageLength = 0;
+          receivedMessage[0] = '\0';
+
+          updateOLED();
+        }
+
+        // IDENTIFY DOT OR DASH
+
+        if (duration < DOT_DASH_THRESHOLD) {
+
+          if (morseLength < 5) {
+            morse[morseLength++] = '.';
+            morse[morseLength] = '\0';
+          }
+
+#if DEBUG_PULSES
+          Serial.print(F("\nDOT "));
+          Serial.print(duration);
+          Serial.println(F(" ms"));
+#endif
+
+        }
+
+        else {
+
+          if (morseLength < 5) {
+            morse[morseLength++] = '-';
+            morse[morseLength] = '\0';
+          }
+
+#if DEBUG_PULSES
+          Serial.print(F("\nDASH "));
+          Serial.print(duration);
+          Serial.println(F(" ms"));
+#endif
+
+        }
+
+        lastPulseEnd = now;
+
+        letterPrinted = false;
+        wordSpacePrinted = false;
+
+        updateOLED();
+      }
+
+#if DEBUG_PULSES
+      else {
+        Serial.print(F("Ignored pulse: "));
+        Serial.print(duration);
+        Serial.println(F(" ms"));
+      }
+#endif
+
+    }
+  }
+
+  // ---------------------------------
+  // PROCESS LETTERS AND WORDS
+  // ---------------------------------
+
+  if (messageStarted &&
+      stableState == HIGH &&
+      !receivingPulse &&
+      lastPulseEnd > 0) {
+
+    unsigned long gap = now - lastPulseEnd;
+
+    // ---------------------------------
+    // MESSAGE COMPLETED
+    // ---------------------------------
+
+    if (gap >= MESSAGE_END_GAP) {
+
+      finishCharacter();
+
+      Serial.println();
+
+      Serial.println(F("Waiting for next transmission..."));
+      Serial.println();
+
+      messageStarted = false;
+      letterPrinted = false;
+      wordSpacePrinted = false;
+
+      lastPulseEnd = 0;
+      morseLength = 0;
+      morse[0] = '\0';
+
+      updateOLED();
+    }
+
+    // ---------------------------------
+    // LETTER SEPARATION
+    // ---------------------------------
+
+    else if (gap >= LETTER_GAP &&
+             morseLength > 0) {
+
+      finishCharacter();
+    }
+
+    // ---------------------------------
+    // WORD SEPARATION
+    // ---------------------------------
+
+    else if (gap >= WORD_GAP &&
+             letterPrinted &&
+             !wordSpacePrinted) {
+
+      Serial.print(' ');
+
+      addToMessage(' ');
+
+      wordSpacePrinted = true;
+
+      updateOLED();
+    }
+
+  }
+
+}
